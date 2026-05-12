@@ -16,11 +16,15 @@ Layout::
 
 from __future__ import annotations
 
+from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QGroupBox, QFrame, QProgressBar, QCheckBox,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
 )
-from PyQt6.QtCore import pyqtSignal, Qt
 
 from polar_sync.devices.scanner import ScannedDevice
 
@@ -181,7 +185,6 @@ class DevicePanel(QGroupBox):
         self._scan_status.setText(f"Found {len(devices)} Polar device(s)")
 
         existing_macs = set(self._cards.keys())
-        new_macs = {d.mac for d in devices}
 
         # Add new devices
         for dev in devices:
@@ -224,6 +227,8 @@ class DevicePanel(QGroupBox):
         if card:
             card._status_label.setText(f"failed: {msg}" if msg else "failed")
             card._status_label.setStyleSheet("color: #F38BA8; font-size: 11px;")
+            card._btn_action.setText("Retry")
+            card._btn_action.setStyleSheet("")
             card.set_action_enabled(True)
 
     # ------------------------------------------------------------------
@@ -236,6 +241,7 @@ class DevicePanel(QGroupBox):
             return
         dev = ScannedDevice(name=name, mac=mac, rssi=0, is_polar=True)
         card = DeviceCard(dev)
+        card._rssi_label.setText("-- dBm")
         card.connect_requested.connect(self.connect_device.emit)
         card.disconnect_requested.connect(self.disconnect_device.emit)
         self._cards_layout.addWidget(card)

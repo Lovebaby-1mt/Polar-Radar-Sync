@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
-from PyQt6.QtWidgets import QWidget, QHBoxLayout, QLabel, QFrame
-from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel
 
 
 class RadarPanel(QFrame):
-    """Compact radar status display: listening state, magic detected, packet rate."""
+    """Compact radar status display: listening state, magic detected, packet rate, config."""
 
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        bind_ip: str = "0.0.0.0",
+        bind_port: int = 4098,
+        dca1000_ip: str = "",
+        parent=None,
+    ):
         super().__init__(parent)
         self.setFrameStyle(QFrame.Shape.StyledPanel)
-        self.setObjectName("radarPanel")
+        self.setStyleSheet(
+            "RadarPanel { border: 1px solid #45475A; border-radius: 4px; }"
+        )
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setContentsMargins(10, 5, 10, 5)
 
         self._dot = QLabel("●")
         self._dot.setFixedWidth(20)
@@ -32,15 +39,23 @@ class RadarPanel(QFrame):
 
         layout.addStretch()
 
+        # Config info
+        cfg_text = f"{bind_ip}:{bind_port}"
+        if dca1000_ip:
+            cfg_text += f"  ←  DCA1000 {dca1000_ip}"
+        self._cfg_label = QLabel(cfg_text)
+        self._cfg_label.setStyleSheet("color: #6C7086; font-size: 10px;")
+        layout.addWidget(self._cfg_label)
+
     def update_status(self, listening: bool, magic_detected: bool, rate: float) -> None:
         if magic_detected:
-            color = "#A6E3A1"  # green
+            color = "#A6E3A1"
             text = "RADAR: TRIGGER DETECTED"
         elif listening:
-            color = "#F9E2AF"  # yellow
+            color = "#F9E2AF"
             text = "RADAR: listening..."
         else:
-            color = "#6C7086"  # grey
+            color = "#6C7086"
             text = "RADAR: idle"
 
         self._dot.setStyleSheet(f"color: {color}; font-size: 16px;")

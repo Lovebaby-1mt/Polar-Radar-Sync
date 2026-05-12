@@ -1,8 +1,6 @@
 """Catppuccin Mocha dark theme for PyQt6."""
 
-from PyQt6.QtGui import QPalette, QColor
-from PyQt6.QtCore import Qt
-
+from PyQt6.QtGui import QColor, QPalette
 
 # Catppuccin Mocha palette
 _COLORS = {
@@ -20,7 +18,6 @@ _COLORS = {
     "yellow": "#F9E2AF",
     "blue": "#89B4FA",
     "purple": "#CBA6F7",
-    "teal": "#94E2D5",
 }
 
 
@@ -89,5 +86,22 @@ def apply_dark_theme(app) -> None:
         }}
         QLabel {{
             color: {_COLORS["text"]};
+        }}
+        QSplitter::handle {{
+            background-color: {_COLORS["surface1"]};
+            width: 2px;
+        }}
+        QScrollBar:vertical {{
+            background-color: {_COLORS["mantle"]};
+            width: 10px;
+            border: none;
+        }}
+        QScrollBar::handle:vertical {{
+            background-color: {_COLORS["surface1"]};
+            min-height: 30px;
+            border-radius: 4px;
+        }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+            height: 0;
         }}
     """)

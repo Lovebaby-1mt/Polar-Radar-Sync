@@ -28,9 +28,26 @@ class ECGPlotWidget(pg.PlotWidget):
 
         self.setLabel("left", "ECG", units="a.u.")
         self.setYRange(-3000, 3000)
+        self.setXRange(-self._window_seconds, 0)
 
         self._curve = self.plot(pen=pg.mkPen(color="#A6E3A1", width=1.5))
-        self.setTitle(f"<b>{device_name}</b>", color="#CDD6F4", size="11pt")
+        self._curve.setDownsampling(auto=True)
+        self._curve.setClipToView(True)
+        self._quality_color = "#A6E3A1"
+        self._update_title()
+
+    def _update_title(self) -> None:
+        self.setTitle(
+            f"<span style='color:{self._quality_color}; font-size:16pt;'>●</span> "
+            f"<b>{self._device_name}</b>",
+            color="#CDD6F4", size="11pt",
+        )
+
+    def update_quality(self, level: str) -> None:
+        """Update the quality indicator dot color in the title."""
+        colors = {"good": "#A6E3A1", "warning": "#F9E2AF", "error": "#F38BA8"}
+        self._quality_color = colors.get(level, "#A6E3A1")
+        self._update_title()
 
     def update_data(self, timestamps: np.ndarray, values: np.ndarray) -> None:
         """Update the displayed waveform."""
@@ -41,15 +58,14 @@ class ECGPlotWidget(pg.PlotWidget):
         t_now = timestamps[-1]
         t_rel = timestamps - t_now  # negative values = past
 
-        # Show only the visible window
-        mask = t_rel >= -self._window_seconds
-        t_vis = t_rel[mask]
-        v_vis = values[mask]
+        # Use searchsorted for monotonic timestamp slicing (faster than boolean mask)
+        cutoff = -self._window_seconds
+        start_idx = int(np.searchsorted(t_rel, cutoff))
+        t_vis = t_rel[start_idx:]
+        v_vis = values[start_idx:]
 
         if len(v_vis) == 0:
             return
-
-        self.setXRange(-self._window_seconds, 0)
 
         # Auto Y range
         if len(v_vis) > 10:
