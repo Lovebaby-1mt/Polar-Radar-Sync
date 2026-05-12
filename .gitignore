@@ -25,6 +25,7 @@ venv/
 
 # Test cache
 .pytest_cache/
+.coverage
 
 # Output data
 sessions/
