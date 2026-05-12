@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from polar_sync.state import StateMachine
 
 
-def soft_reset(buffers: dict[str, "SignalBuffer"]) -> dict[str, float]:
+def soft_reset(buffers: dict[str, SignalBuffer]) -> dict[str, float]:
     """
     Perform a soft (signal-only) reset.
 
@@ -42,8 +42,8 @@ def soft_reset(buffers: dict[str, "SignalBuffer"]) -> dict[str, float]:
 
 
 def hard_reset(
-    buffers: dict[str, "SignalBuffer"],
-    state_machine: "StateMachine",
+    buffers: dict[str, SignalBuffer],
+    state_machine: StateMachine,
 ) -> None:
     """
     Perform a hard (device) reset.

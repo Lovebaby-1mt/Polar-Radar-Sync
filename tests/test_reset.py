@@ -1,8 +1,7 @@
 """Tests for reset operations."""
-import pytest
-from polar_sync.signal.reset import soft_reset, hard_reset
 from polar_sync.signal.buffer import SignalBuffer
-from polar_sync.state import StateMachine, DeviceState
+from polar_sync.signal.reset import hard_reset, soft_reset
+from polar_sync.state import DeviceState, StateMachine
 
 
 class TestSoftReset:

@@ -48,53 +48,19 @@ Multi-device: adds device name prefix::
 
 from __future__ import annotations
 
-import threading
+import logging
 import queue
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 
+from polar_sync.config import sanitize_device_name
+from polar_sync.storage.commands import Close, Flush, WriteECG, WriteEvent, WriteHR
 
-# ---------------------------------------------------------------------------
-# Write commands
-# ---------------------------------------------------------------------------
-
-class _WriteCmd:
-    pass
-
-
-class _WriteECG(_WriteCmd):
-    __slots__ = ("device", "timestamp", "samples")
-    def __init__(self, device: str, timestamp: float, samples: list[float]):
-        self.device = device
-        self.timestamp = timestamp
-        self.samples = samples
-
-
-class _WriteHR(_WriteCmd):
-    __slots__ = ("device", "timestamp", "bpm", "rris")
-    def __init__(self, device: str, timestamp: float, bpm: float, rris: list[float]):
-        self.device = device
-        self.timestamp = timestamp
-        self.bpm = bpm
-        self.rris = rris
-
-
-class _WriteEvent(_WriteCmd):
-    __slots__ = ("event",)
-    def __init__(self, event: str):
-        self.event = event
-
-
-class _Flush(_WriteCmd):
-    pass
-
-
-class _Close(_WriteCmd):
-    pass
+_logger = logging.getLogger("polar_sync.storage.txt_writer")
 
 
 # ---------------------------------------------------------------------------
@@ -132,10 +98,9 @@ class TXTWriter:
         self._flush_interval = flush_interval
         self._multi_device = len(devices) > 1
 
-        self._queue: queue.Queue[_WriteCmd | None] = queue.Queue()
-        self._thread: Optional[threading.Thread] = None
+        self._queue: queue.Queue[WriteECG | WriteHR | WriteEvent | Flush | Close | None] = queue.Queue()
+        self._thread: threading.Thread | None = None
         self._running = False
-        self._log_fn = print
         self._t0 = 0.0
 
         # Per-device file handles + buffers
@@ -155,7 +120,6 @@ class TXTWriter:
     # ------------------------------------------------------------------
 
     def start(self, log_fn=print) -> None:
-        self._log_fn = log_fn
         self._path_prefix.mkdir(parents=True, exist_ok=True)
         self._t0 = time.perf_counter()
         self._base_ts = self._t0
@@ -165,10 +129,11 @@ class TXTWriter:
         ts_display = f"{now.year}.{now.month}.{now.day} {now.hour}.{now.minute:02d}.{now.second:02d}"
 
         for dev in self._devices:
-            # File names
+            # File names (sanitized for path safety)
+            safe_name = sanitize_device_name(dev)
             if self._multi_device:
-                ecg_name = f"{dev}_ECG_{ts_str}.txt"
-                hr_name = f"{dev}_HR_{ts_str}.txt"
+                ecg_name = f"{safe_name}_ECG_{ts_str}.txt"
+                hr_name = f"{safe_name}_HR_{ts_str}.txt"
             else:
                 ecg_name = f"ECG_{ts_str}.txt"
                 hr_name = f"HR_{ts_str}.txt"
@@ -177,30 +142,30 @@ class TXTWriter:
             hr_path = self._path_prefix / hr_name
 
             # Open ECG file + write header
-            f_ecg = open(ecg_path, "w", encoding="utf-8")
-            f_ecg.write(f"# File: ECG data\n")
+            f_ecg = open(ecg_path, "w", encoding="utf-8")  # noqa: SIM115
+            f_ecg.write("# File: ECG data\n")
             f_ecg.write(f"# Collection Timestamp: {ts_display}\n")
             f_ecg.write(f"# Sample Rate: {self._sample_rate} Hz\n")
             f_ecg.write(f"# Resolution: {self._ecg_resolution} bit\n")
             f_ecg.write(f"# Device: {dev}\n")
-            f_ecg.write(f"# Columns:\n")
-            f_ecg.write(f"# 1. Timestamp in milliseconds (MS)\n")
-            f_ecg.write(f"# 2. ECG Voltage raw ADC (ECG)\n")
-            f_ecg.write(f"MS, ECG\n")
+            f_ecg.write("# Columns:\n")
+            f_ecg.write("# 1. Timestamp in milliseconds (MS)\n")
+            f_ecg.write("# 2. ECG Voltage raw ADC (ECG)\n")
+            f_ecg.write("MS, ECG\n")
             self._ecg_files[dev] = f_ecg
 
             # Open HR file + write header (matching Polar SDK format)
-            f_hr = open(hr_path, "w", encoding="utf-8")
-            f_hr.write(f"# File: Heart Rate data\n")
+            f_hr = open(hr_path, "w", encoding="utf-8")  # noqa: SIM115
+            f_hr.write("# File: Heart Rate data\n")
             f_hr.write(f"# Collection Timestamp: {ts_display}\n")
             f_hr.write(f"# Device Info: {dev}\n")
-            f_hr.write(f"# Application Version: 2.0.0\n")
-            f_hr.write(f"# Columns:\n")
-            f_hr.write(f"# 1. Heart Rate (beats per minute) (HR)\n")
-            f_hr.write(f"# 2. RR interval (time between two beats) in milliseconds (RR)\n")
-            f_hr.write(f"# 3. Measurement sample timestamps in milliseconds (MS)\n")
-            f_hr.write(f"# 4. Skin Contact Status (0 = false, 1 = true) (SC)\n")
-            f_hr.write(f"HR, RR, MS, SC\n")
+            f_hr.write("# Application Version: 2.0.0\n")
+            f_hr.write("# Columns:\n")
+            f_hr.write("# 1. Heart Rate (beats per minute) (HR)\n")
+            f_hr.write("# 2. RR interval (time between two beats) in milliseconds (RR)\n")
+            f_hr.write("# 3. Measurement sample timestamps in milliseconds (MS)\n")
+            f_hr.write("# 4. Skin Contact Status (0 = false, 1 = true) (SC)\n")
+            f_hr.write("HR, RR, MS, SC\n")
             self._hr_files[dev] = f_hr
 
             # Init buffers
@@ -215,24 +180,24 @@ class TXTWriter:
             target=self._writer_loop, name="txt-writer", daemon=True
         )
         self._thread.start()
-        self._log_fn(f"[TXT] Opened {len(self._devices)} device file(s) in {self._path_prefix}")
+        _logger.info("Opened %d device file(s) in %s", len(self._devices), self._path_prefix)
 
     def stop(self) -> None:
-        self._queue.put(_Close())
+        self._queue.put(Close())
         if self._thread:
             self._thread.join(timeout=10)
 
     def queue_ecg(self, device: str, timestamp: float, samples: list[float]) -> None:
-        self._queue.put(_WriteECG(device, timestamp, samples))
+        self._queue.put(WriteECG(device, timestamp, samples))
 
     def queue_hr(self, device: str, timestamp: float, bpm: float, rris: list[float]) -> None:
-        self._queue.put(_WriteHR(device, timestamp, bpm, rris))
+        self._queue.put(WriteHR(device, timestamp, bpm, rris))
 
     def queue_event(self, event: str) -> None:
-        self._events.append(event)
+        self._queue.put(WriteEvent(event))
 
     def trigger_flush(self) -> None:
-        self._queue.put(_Flush())
+        self._queue.put(Flush())
 
     # ------------------------------------------------------------------
     # Writer thread
@@ -251,22 +216,22 @@ class TXTWriter:
                     last_flush = now
                 continue
 
-            if isinstance(cmd, _Close):
+            if isinstance(cmd, Close):
                 self._flush_to_disk()
                 self._close_files()
                 self._running = False
                 break
-            elif isinstance(cmd, _Flush):
+            elif isinstance(cmd, Flush):
                 self._flush_to_disk()
                 last_flush = time.perf_counter()
-            elif isinstance(cmd, _WriteECG):
+            elif isinstance(cmd, WriteECG):
                 self._buffer_ecg(cmd)
-            elif isinstance(cmd, _WriteHR):
+            elif isinstance(cmd, WriteHR):
                 self._buffer_hr(cmd)
-            elif isinstance(cmd, _WriteEvent):
+            elif isinstance(cmd, WriteEvent):
                 self._events.append(cmd.event)
 
-    def _buffer_ecg(self, cmd: _WriteECG) -> None:
+    def _buffer_ecg(self, cmd: WriteECG) -> None:
         buf = self._ecg_bufs.get(cmd.device)
         if buf is None:
             return
@@ -274,12 +239,13 @@ class TXTWriter:
         base_ms = (cmd.timestamp - self._base_ts) * 1000.0
         dt_ms = 1000.0 / self._sample_rate  # ms per sample
         n = len(cmd.samples)
-        for i, s in enumerate(cmd.samples):
-            ms = base_ms + i * dt_ms
-            buf.append(f"{ms:.2f}, {int(s)}\n")
+        buf.extend(
+            f"{base_ms + i * dt_ms:.2f}, {int(s)}\n"
+            for i, s in enumerate(cmd.samples)
+        )
         self._ecg_counts[cmd.device] = self._ecg_counts.get(cmd.device, 0) + n
 
-    def _buffer_hr(self, cmd: _WriteHR) -> None:
+    def _buffer_hr(self, cmd: WriteHR) -> None:
         buf = self._hr_bufs.get(cmd.device)
         if buf is None:
             return
@@ -312,7 +278,7 @@ class TXTWriter:
                         f.flush()
                     hbuf.clear()
         except Exception as e:
-            self._log_fn(f"[TXT] Flush error: {e}")
+            _logger.error("Flush error: %s", e)
 
     def _close_files(self) -> None:
         dur = time.perf_counter() - self._t0
@@ -327,8 +293,8 @@ class TXTWriter:
                     f_hr.write(f"# Duration: {dur:.1f}s\n")
                     f_hr.write(f"# Total HR updates: {self._hr_counts.get(dev, 0)}\n")
                     f_hr.close()
-                except Exception:
-                    pass
+                except Exception as e:
+                    _logger.debug("HR file close error: %s", e)
 
             f_ecg = self._ecg_files.get(dev)
             if f_ecg:
@@ -336,11 +302,11 @@ class TXTWriter:
                     f_ecg.write(f"# Duration: {dur:.1f}s\n")
                     f_ecg.write(f"# Total samples: {self._ecg_counts.get(dev, 0)}\n")
                     f_ecg.close()
-                except Exception:
-                    pass
+                except Exception as e:
+                    _logger.debug("ECG file close error: %s", e)
 
-        self._log_fn(
-            f"[TXT] Closed files | {dur:.1f}s | ECG:{total_ecg} | HR:{total_hr}"
+        _logger.info(
+            "Closed files | %.1fs | ECG:%d | HR:%d", dur, total_ecg, total_hr
         )
 
     # ------------------------------------------------------------------

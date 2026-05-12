@@ -18,11 +18,17 @@ Data flows from BLE callbacks → thread-safe deque → SignalBuffer.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
-from typing import Optional, Callable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from polar_sync.signal.buffer import SignalBuffer
+
+_logger = logging.getLogger("polar_sync.devices.polar")
 
 
 class PolarCollector:
@@ -65,15 +71,38 @@ class PolarCollector:
         self._max_reconnect = max_reconnect
         self._reconnect_delay = reconnect_delay
 
-        self.buffer = SignalBuffer(display_maxlen=ecg_sample_rate * 10)
-        self.connected = False
-        self.streaming = False
+        self.buffer = SignalBuffer(display_maxlen=ecg_sample_rate * 5)
+        self._connected = threading.Event()
+        self._streaming = threading.Event()
 
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._thread: Optional[threading.Thread] = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
         self._device = None  # polar_python.PolarDevice
         self._running = False
-        self._log_fn: Callable[[str], None] = print
+        self._ecg_errors = 0
+        self._hr_errors = 0
+
+    @property
+    def connected(self) -> bool:
+        return self._connected.is_set()
+
+    @connected.setter
+    def connected(self, value: bool) -> None:
+        if value:
+            self._connected.set()
+        else:
+            self._connected.clear()
+
+    @property
+    def streaming(self) -> bool:
+        return self._streaming.is_set()
+
+    @streaming.setter
+    def streaming(self, value: bool) -> None:
+        if value:
+            self._streaming.set()
+        else:
+            self._streaming.clear()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -114,7 +143,6 @@ class PolarCollector:
 
         Returns True on success.
         """
-        self._log_fn = log_fn or print
         if not self._loop:
             return False
 
@@ -124,7 +152,7 @@ class PolarCollector:
         try:
             return fut.result(timeout=60)
         except Exception as e:
-            self._log_fn(f"[{self.name}] Connect error: {e}")
+            _logger.error("[%s] Connect error: %s", self.name, e)
             return False
 
     async def _do_connect(self) -> bool:
@@ -133,19 +161,19 @@ class PolarCollector:
         attempts = self._max_reconnect if self._auto_reconnect else 1
         for i in range(1, attempts + 1):
             try:
-                self._log_fn(f"[{self.name}] Connecting {self.mac} ({i}/{attempts})...")
+                _logger.info("[%s] Connecting %s (%d/%d)...", self.name, self.mac, i, attempts)
                 dev = PolarDevice(self.mac)
                 await asyncio.wait_for(dev.connect(), timeout=30)
                 self._device = dev
                 self.connected = True
-                self._log_fn(f"[{self.name}] Connected")
+                _logger.info("[%s] Connected", self.name)
                 return True
             except Exception as e:
-                self._log_fn(f"[{self.name}] Attempt {i} failed: {e}")
+                _logger.warning("[%s] Attempt %d failed: %s", self.name, i, e)
                 self._device = None
                 if i < attempts:
                     await asyncio.sleep(self._reconnect_delay)
-        self._log_fn(f"[{self.name}] All attempts failed")
+        _logger.error("[%s] All attempts failed", self.name)
         return False
 
     def disconnect(self) -> None:
@@ -155,14 +183,14 @@ class PolarCollector:
         async def _dc():
             try:
                 await self._device.disconnect()
-            except Exception:
-                pass
+            except Exception as e:
+                _logger.debug("[%s] Disconnect error: %s", self.name, e)
 
         fut = asyncio.run_coroutine_threadsafe(_dc(), self._loop)
         try:
             fut.result(timeout=10)
-        except Exception:
-            pass
+        except Exception as e:
+            _logger.debug("[%s] Disconnect wait error: %s", self.name, e)
         self.connected = False
         self.streaming = False
         self._device = None
@@ -173,7 +201,6 @@ class PolarCollector:
 
     def start_streams(self, log_fn: Callable[[str], None] | None = None) -> None:
         """Start ECG + HR streams."""
-        self._log_fn = log_fn or print
         if not self._loop or not self.connected:
             return
 
@@ -183,9 +210,9 @@ class PolarCollector:
         )
         try:
             fut.result(timeout=15)
-            self._log_fn(f"[{self.name}] HR stream OK")
+            _logger.info("[%s] HR stream OK", self.name)
         except Exception as e:
-            self._log_fn(f"[{self.name}] HR error: {e}")
+            _logger.warning("[%s] HR error: %s", self.name, e)
 
         # ECG
         fut = asyncio.run_coroutine_threadsafe(
@@ -194,9 +221,9 @@ class PolarCollector:
         try:
             fut.result(timeout=15)
             self.streaming = True
-            self._log_fn(f"[{self.name}] ECG stream OK ({self._ecg_sr} Hz)")
+            _logger.info("[%s] ECG stream OK (%d Hz)", self.name, self._ecg_sr)
         except Exception as e:
-            self._log_fn(f"[{self.name}] ECG error: {e}")
+            _logger.warning("[%s] ECG error: %s", self.name, e)
 
     async def _do_start_hr(self):
         await self._device.start_hr_stream(self._hr_cb)
@@ -215,18 +242,18 @@ class PolarCollector:
         async def _stop():
             try:
                 await self._device.stop_ecg_stream()
-            except Exception:
-                pass
+            except Exception as e:
+                _logger.debug("[%s] Stop ECG error: %s", self.name, e)
             try:
                 await self._device.stop_hr_stream()
-            except Exception:
-                pass
+            except Exception as e:
+                _logger.debug("[%s] Stop HR error: %s", self.name, e)
 
         fut = asyncio.run_coroutine_threadsafe(_stop(), self._loop)
         try:
             fut.result(timeout=10)
-        except Exception:
-            pass
+        except Exception as e:
+            _logger.debug("[%s] Stop streams wait error: %s", self.name, e)
         self.streaming = False
 
     # ------------------------------------------------------------------
@@ -239,8 +266,10 @@ class PolarCollector:
             ts = time.perf_counter()
             samples = [float(v) for v in data.data]
             self.buffer.push_ecg(ts, samples)
-        except Exception:
-            pass
+        except Exception as e:
+            self._ecg_errors += 1
+            if self._ecg_errors <= 3 or self._ecg_errors % 100 == 0:
+                _logger.warning("[%s] ECG callback error (#%d): %s", self.name, self._ecg_errors, e)
 
     def _hr_cb(self, data) -> None:
         """HR data callback from polar_python."""
@@ -252,8 +281,10 @@ class PolarCollector:
                 else []
             )
             self.buffer.push_hr(time.perf_counter(), bpm, rris)
-        except Exception:
-            pass
+        except Exception as e:
+            self._hr_errors += 1
+            if self._hr_errors <= 3 or self._hr_errors % 100 == 0:
+                _logger.warning("[%s] HR callback error (#%d): %s", self.name, self._hr_errors, e)
 
 
 # ==========================================================================
@@ -284,7 +315,7 @@ class DeviceManager:
         return [c.name for c in self.collectors.values()]
 
     @property
-    def all_buffers(self) -> dict[str, "SignalBuffer"]:
+    def all_buffers(self) -> dict[str, SignalBuffer]:
         return {c.name: c.buffer for c in self.collectors.values()}
 
     def get_by_mac(self, mac: str) -> PolarCollector | None:
@@ -332,7 +363,7 @@ class DeviceManager:
         c = self.collectors.get(mac)
         if not c:
             return False
-        if not c.connected:
+        if not c.connected and (c._thread is None or not c._thread.is_alive()):
             c.start_loop()
         return c.connect(log_fn)
 

@@ -1,6 +1,5 @@
 """Tests for QualityMonitor."""
-import pytest
-from polar_sync.signal.quality import QualityMonitor, QualityLevel
+from polar_sync.signal.quality import QualityLevel, QualityMonitor
 
 
 class TestQualityMonitor:

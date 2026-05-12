@@ -9,8 +9,8 @@ Detects:
 
 from __future__ import annotations
 
-from enum import StrEnum
 from dataclasses import dataclass
+from enum import StrEnum
 
 
 class QualityLevel(StrEnum):

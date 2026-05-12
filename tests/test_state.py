@@ -1,5 +1,4 @@
 """Tests for StateMachine."""
-import pytest
 from polar_sync.state import DeviceState, StateMachine
 
 

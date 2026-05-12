@@ -1,6 +1,6 @@
 """Tests for SignalBuffer."""
-import pytest
 import time
+
 from polar_sync.signal.buffer import SignalBuffer
 
 
@@ -31,7 +31,7 @@ class TestSignalBuffer:
         buf.push_ecg(time.perf_counter(), [1.0])
         buf.push_hr(time.perf_counter(), 72.0, [])
         buf.reset_all()
-        t, v = buf.get_ecg_arrays()
+        _t, v = buf.get_ecg_arrays()
         assert len(v) == 0
         chunks = buf.drain_rec_ecg()
         assert len(chunks) == 0

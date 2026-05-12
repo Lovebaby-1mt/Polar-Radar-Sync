@@ -44,54 +44,19 @@ Multi-device variant (when >1 device)::
 
 from __future__ import annotations
 
-import threading
+import logging
 import queue
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 import h5py
 import numpy as np
 
+from polar_sync.storage.commands import Close, Flush, WriteECG, WriteEvent, WriteHR
 
-# ---------------------------------------------------------------------------
-# Write commands
-# ---------------------------------------------------------------------------
-
-class _WriteCmd:
-    pass
-
-
-class _WriteECG(_WriteCmd):
-    __slots__ = ("device", "timestamp", "samples")
-    def __init__(self, device: str, timestamp: float, samples: list[float]):
-        self.device = device
-        self.timestamp = timestamp
-        self.samples = samples
-
-
-class _WriteHR(_WriteCmd):
-    __slots__ = ("device", "timestamp", "bpm", "rris")
-    def __init__(self, device: str, timestamp: float, bpm: float, rris: list[float]):
-        self.device = device
-        self.timestamp = timestamp
-        self.bpm = bpm
-        self.rris = rris
-
-
-class _WriteEvent(_WriteCmd):
-    __slots__ = ("event",)
-    def __init__(self, event: str):
-        self.event = event
-
-
-class _Flush(_WriteCmd):
-    pass
-
-
-class _Close(_WriteCmd):
-    pass
+_logger = logging.getLogger("polar_sync.storage.hdf5_writer")
 
 
 # ---------------------------------------------------------------------------
@@ -124,11 +89,10 @@ class HDF5Writer:
         self._flush_interval = flush_interval
         self._multi_device = len(devices) > 1
 
-        self._queue: queue.Queue[_WriteCmd | None] = queue.Queue()
-        self._thread: Optional[threading.Thread] = None
+        self._queue: queue.Queue[WriteECG | WriteHR | WriteEvent | Flush | Close | None] = queue.Queue()
+        self._thread: threading.Thread | None = None
         self._running = False
-        self._h5: Optional[h5py.File] = None
-        self._log_fn = print
+        self._h5: h5py.File | None = None
         self._t0 = 0.0
         self._ecg_counts: dict[str, int] = {}
         self._hr_counts: dict[str, int] = {}
@@ -138,7 +102,7 @@ class HDF5Writer:
         self._ecg_v_bufs: dict[str, list[float]] = {}
         self._hr_ts_bufs: dict[str, list[float]] = {}
         self._hr_bpm_bufs: dict[str, list[float]] = {}
-        self._hr_rri_bufs: dict[str, list[float]] = []
+        self._hr_rri_bufs: dict[str, list[float]] = {}
         self._events: list[str] = []
 
     # ------------------------------------------------------------------
@@ -146,9 +110,12 @@ class HDF5Writer:
     # ------------------------------------------------------------------
 
     def start(self, log_fn=print) -> None:
-        self._log_fn = log_fn
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._h5 = h5py.File(str(self._path), "w")
+        try:
+            self._h5 = h5py.File(str(self._path), "w")
+        except Exception as e:
+            _logger.error("Failed to open HDF5 file: %s", e)
+            raise
         self._t0 = time.perf_counter()
 
         comp = self._compression
@@ -220,6 +187,7 @@ class HDF5Writer:
             self._ecg_v_bufs[dev] = []
             self._hr_ts_bufs[dev] = []
             self._hr_bpm_bufs[dev] = []
+            self._hr_rri_bufs[dev] = []
             self._ecg_counts[dev] = 0
             self._hr_counts[dev] = 0
 
@@ -229,24 +197,24 @@ class HDF5Writer:
             target=self._writer_loop, name="hdf5-writer", daemon=True
         )
         self._thread.start()
-        self._log_fn(f"[HDF5] Opened {self._path.name}")
+        _logger.info("Opened %s", self._path.name)
 
     def stop(self) -> None:
-        self._queue.put(_Close())
+        self._queue.put(Close())
         if self._thread:
             self._thread.join(timeout=10)
 
     def queue_ecg(self, device: str, timestamp: float, samples: list[float]) -> None:
-        self._queue.put(_WriteECG(device, timestamp, samples))
+        self._queue.put(WriteECG(device, timestamp, samples))
 
     def queue_hr(self, device: str, timestamp: float, bpm: float, rris: list[float]) -> None:
-        self._queue.put(_WriteHR(device, timestamp, bpm, rris))
+        self._queue.put(WriteHR(device, timestamp, bpm, rris))
 
     def queue_event(self, event: str) -> None:
-        self._queue.put(_WriteEvent(event))
+        self._queue.put(WriteEvent(event))
 
     def trigger_flush(self) -> None:
-        self._queue.put(_Flush())
+        self._queue.put(Flush())
 
     # ------------------------------------------------------------------
     # Writer thread
@@ -265,22 +233,22 @@ class HDF5Writer:
                     last_flush = now
                 continue
 
-            if isinstance(cmd, _Close):
+            if isinstance(cmd, Close):
                 self._flush_to_disk()
                 self._close_file()
                 self._running = False
                 break
-            elif isinstance(cmd, _Flush):
+            elif isinstance(cmd, Flush):
                 self._flush_to_disk()
                 last_flush = time.perf_counter()
-            elif isinstance(cmd, _WriteECG):
+            elif isinstance(cmd, WriteECG):
                 self._buffer_ecg(cmd)
-            elif isinstance(cmd, _WriteHR):
+            elif isinstance(cmd, WriteHR):
                 self._buffer_hr(cmd)
-            elif isinstance(cmd, _WriteEvent):
+            elif isinstance(cmd, WriteEvent):
                 self._events.append(cmd.event)
 
-    def _buffer_ecg(self, cmd: _WriteECG) -> None:
+    def _buffer_ecg(self, cmd: WriteECG) -> None:
         buf_ts = self._ecg_ts_bufs.get(cmd.device)
         buf_v = self._ecg_v_bufs.get(cmd.device)
         if buf_ts is None:
@@ -294,16 +262,16 @@ class HDF5Writer:
             buf_v.append(s)
         self._ecg_counts[cmd.device] = self._ecg_counts.get(cmd.device, 0) + n
 
-    def _buffer_hr(self, cmd: _WriteHR) -> None:
+    def _buffer_hr(self, cmd: WriteHR) -> None:
         buf_ts = self._hr_ts_bufs.get(cmd.device)
         buf_bpm = self._hr_bpm_bufs.get(cmd.device)
+        buf_rri = self._hr_rri_bufs.get(cmd.device)
         if buf_ts is None:
             return
         buf_ts.append(cmd.timestamp)
         buf_bpm.append(cmd.bpm)
-        # RR intervals — for multi-beat HR updates, store average
         avg_rri = float(np.mean(cmd.rris)) if cmd.rris else 0.0
-        self._hr_rri_bufs.append(avg_rri)
+        buf_rri.append(avg_rri)
         self._hr_counts[cmd.device] = self._hr_counts.get(cmd.device, 0) + 1
 
     def _get_ecg_path(self, dev: str) -> tuple[str, str]:
@@ -334,36 +302,38 @@ class HDF5Writer:
 
                 ts_path, v_path = self._get_ecg_path(dev)
                 for path, arr in [(ts_path, ts_arr), (v_path, v_arr)]:
-                    ds = self._h5[path]
-                    old_n = ds.shape[0]
-                    ds.resize(old_n + arr.shape[0], axis=0)
-                    ds[old_n:] = arr
+                    try:
+                        ds = self._h5[path]
+                        old_n = ds.shape[0]
+                        ds.resize(old_n + arr.shape[0], axis=0)
+                        ds[old_n:] = arr
+                    except Exception as e:
+                        _logger.error("ECG flush error for %s/%s: %s", dev, path, e)
 
             # HR
             for dev in self._devices:
                 ts_buf = self._hr_ts_bufs.get(dev, [])
                 bpm_buf = self._hr_bpm_bufs.get(dev, [])
+                rri_buf = self._hr_rri_bufs.get(dev, [])
                 if not ts_buf:
                     continue
                 ts_arr = np.array(ts_buf, dtype=np.float64)
                 bpm_arr = np.array(bpm_buf, dtype=np.float32)
-                # RR intervals — need to split per device
-                # For simplicity, use same order since HR is queued sequentially
-                n_dev = len(ts_buf)
-                rri_all = self._hr_rri_bufs
-                rri_arr = np.array(rri_all[:n_dev], dtype=np.float32) if rri_all else np.zeros(n_dev, dtype=np.float32)
-                if n_dev <= len(rri_all):
-                    del rri_all[:n_dev]
+                rri_arr = np.array(rri_buf, dtype=np.float32)
 
                 ts_buf.clear()
                 bpm_buf.clear()
+                rri_buf.clear()
 
                 ts_path, bpm_path, rri_path = self._get_hr_path(dev)
                 for path, arr in [(ts_path, ts_arr), (bpm_path, bpm_arr), (rri_path, rri_arr)]:
-                    ds = self._h5[path]
-                    old_n = ds.shape[0]
-                    ds.resize(old_n + arr.shape[0], axis=0)
-                    ds[old_n:] = arr
+                    try:
+                        ds = self._h5[path]
+                        old_n = ds.shape[0]
+                        ds.resize(old_n + arr.shape[0], axis=0)
+                        ds[old_n:] = arr
+                    except Exception as e:
+                        _logger.error("HR flush error for %s/%s: %s", dev, path, e)
 
             # Events
             if self._events:
@@ -376,7 +346,7 @@ class HDF5Writer:
 
             self._h5.flush()
         except Exception as e:
-            self._log_fn(f"[HDF5] Flush error: {e}")
+            _logger.error("Flush error: %s", e)
 
     def _close_file(self) -> None:
         if self._h5:
@@ -389,13 +359,14 @@ class HDF5Writer:
                 total_hr = sum(self._hr_counts.values())
                 meta.attrs["ecg_total_samples"] = total_ecg
                 meta.attrs["hr_total_updates"] = total_hr
+                self._h5.flush()
                 self._h5.close()
-                self._log_fn(
-                    f"[HDF5] Closed {self._path.name} | "
-                    f"{dur:.1f}s | ECG:{total_ecg} | HR:{total_hr}"
+                _logger.info(
+                    "Closed %s | %.1fs | ECG:%d | HR:%d",
+                    self._path.name, dur, total_ecg, total_hr,
                 )
             except Exception as e:
-                self._log_fn(f"[HDF5] Close error: {e}")
+                _logger.error("Close error: %s", e)
             self._h5 = None
 
     # ------------------------------------------------------------------

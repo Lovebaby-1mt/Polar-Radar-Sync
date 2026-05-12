@@ -13,7 +13,6 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from typing import Optional
 
 import numpy as np
 
@@ -54,6 +53,11 @@ class SignalBuffer:
         # Rate tracking: (wall_clock, chunk_size) for last few seconds
         self._rate_window: deque[tuple[float, int]] = deque(maxlen=500)
 
+        # Cached effective rate (avoids redundant computation)
+        self._rate_cache: float = 0.0
+        self._rate_cache_ts: float = 0.0
+        self._RATE_CACHE_TTL: float = 0.5  # seconds
+
         # Last chunk timestamp for generating per-sample timestamps
         self._last_chunk_ts: float = 0.0
 
@@ -77,10 +81,9 @@ class SignalBuffer:
             # Generate per-sample timestamps: newest sample = perf_ts,
             # earlier samples = perf_ts - (n-1-i)/sample_rate
             dt = 1.0 / self._sample_rate
-            for i, s in enumerate(samples):
-                t = perf_ts - (n - 1 - i) * dt
-                self.display_t.append(t)
-                self.display_v.append(s)
+            ts_list = [perf_ts - (n - 1 - i) * dt for i in range(n)]
+            self.display_t.extend(ts_list)
+            self.display_v.extend(samples)
 
             # Recording: keep everything
             if self.rec_chunks is not None:
@@ -106,15 +109,17 @@ class SignalBuffer:
         with self._lock:
             if not self.display_v:
                 return np.array([]), np.array([])
-            t = np.array(self.display_t)
-            v = np.array(self.display_v)
-        return t, v
+            t_snap = list(self.display_t)
+            v_snap = list(self.display_v)
+        return np.array(t_snap), np.array(v_snap)
 
     def get_hr_arrays(self) -> tuple[np.ndarray, np.ndarray]:
         with self._lock:
             if not self.hr_display_v:
                 return np.array([]), np.array([])
-            return np.array(self.hr_display_t), np.array(self.hr_display_v)
+            t_snap = list(self.hr_display_t)
+            v_snap = list(self.hr_display_v)
+        return np.array(t_snap), np.array(v_snap)
 
     # ------------------------------------------------------------------
     # Drain recording buffers (called by HDF5Writer)
@@ -183,8 +188,45 @@ class SignalBuffer:
         return baseline
 
     # ------------------------------------------------------------------
+    # Combined snapshot (single lock acquisition for UI tick)
+    # ------------------------------------------------------------------
+
+    def snapshot(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+        """
+        Return (ecg_t, ecg_v, hr_t, hr_v, rate) in a single lock acquisition.
+
+        Replaces separate calls to get_ecg_arrays + get_hr_arrays + effective_rate.
+        """
+        with self._lock:
+            if self.display_v:
+                t_ecg = np.array(list(self.display_t))
+                v_ecg = np.array(list(self.display_v))
+            else:
+                t_ecg = np.array([])
+                v_ecg = np.array([])
+            if self.hr_display_v:
+                t_hr = np.array(list(self.hr_display_t))
+                v_hr = np.array(list(self.hr_display_v))
+            else:
+                t_hr = np.array([])
+                v_hr = np.array([])
+            rate = self._compute_rate_locked()
+        return t_ecg, v_ecg, t_hr, v_hr, rate
+
+    # ------------------------------------------------------------------
     # Effective sample rate
     # ------------------------------------------------------------------
+
+    def _compute_rate_locked(self) -> float:
+        """Compute rate. Caller must hold self._lock."""
+        now = time.perf_counter()
+        window = 2.0
+        total = 0
+        for ts, n in reversed(self._rate_window):
+            if now - ts > window:
+                break
+            total += n
+        return total / window
 
     def get_last_ms(self, ms: float) -> tuple[np.ndarray, np.ndarray]:
         """
@@ -197,24 +239,23 @@ class SignalBuffer:
             if not self.display_v:
                 return np.array([]), np.array([])
             now = time.perf_counter()
-            t = np.array(self.display_t)
-            v = np.array(self.display_v)
-            mask = t >= (now - ms / 1000.0)
-            return t[mask], v[mask]
+            t_snap = list(self.display_t)
+            v_snap = list(self.display_v)
+        t = np.array(t_snap)
+        v = np.array(v_snap)
+        mask = t >= (now - ms / 1000.0)
+        return t[mask], v[mask]
 
     def effective_rate(self) -> float:
         """
         Compute effective ECG sample rate over the last 2 seconds.
 
-        Uses wall-clock time and total samples received in that window.
+        Returns cached value if called within TTL, avoiding redundant computation.
         """
+        now = time.perf_counter()
+        if now - self._rate_cache_ts < self._RATE_CACHE_TTL:
+            return self._rate_cache
         with self._lock:
-            now = time.perf_counter()
-            window = 2.0
-            total = 0
-            for ts, n in reversed(self._rate_window):
-                if now - ts > window:
-                    break
-                total += n
-            # Scale to Hz (samples per second)
-            return total / window
+            self._rate_cache = self._compute_rate_locked()
+            self._rate_cache_ts = now
+            return self._rate_cache

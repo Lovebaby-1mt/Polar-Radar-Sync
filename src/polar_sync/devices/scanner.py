@@ -8,11 +8,13 @@ Runs in a background thread to avoid blocking the UI.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
-from typing import Optional, Callable
 from dataclasses import dataclass
 
 from PyQt6.QtCore import QObject, pyqtSignal
+
+_logger = logging.getLogger("polar_sync.devices.scanner")
 
 
 # Polar Electro Oy service UUID
@@ -47,7 +49,7 @@ class DeviceScanner(QObject):
         super().__init__()
         self._timeout = timeout
         self._running = False
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
 
     @property
     def is_scanning(self) -> bool:

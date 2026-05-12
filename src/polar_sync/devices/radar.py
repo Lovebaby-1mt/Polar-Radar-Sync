@@ -9,13 +9,19 @@ Lightweight UDP listener on port 4098 that:
 
 from __future__ import annotations
 
+import logging
 import socket
 import threading
 import time
 from collections import deque
-from typing import Optional, Callable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
+
+_logger = logging.getLogger("polar_sync.devices.radar")
 
 
 class RadarMonitor(QObject):
@@ -40,6 +46,7 @@ class RadarMonitor(QObject):
         magic_word_hex: str = "0201040306050807",
         stop_timeout: float = 2.0,
         listen_only_when_armed: bool = True,
+        allowed_ip: str = "",
     ):
         super().__init__()
         self._bind_ip = bind_ip
@@ -47,9 +54,10 @@ class RadarMonitor(QObject):
         self._magic_word = bytes.fromhex(magic_word_hex)
         self._stop_timeout = stop_timeout
         self._listen_only_when_armed = listen_only_when_armed
+        self._allowed_ip = allowed_ip
 
-        self._sock: Optional[socket.socket] = None
-        self._thread: Optional[threading.Thread] = None
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._running = False
         self.listening = False
@@ -60,7 +68,6 @@ class RadarMonitor(QObject):
         self._total_packets = 0
         self._pkt_window: deque[float] = deque(maxlen=200)
         self._stop_emitted = False
-        self._log_fn: Callable[[str], None] = print
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -68,7 +75,6 @@ class RadarMonitor(QObject):
 
     def start(self, log_fn: Callable[[str], None] | None = None) -> None:
         """Start the monitor thread. Binds immediately unless listen_only_when_armed."""
-        self._log_fn = log_fn or print
         self._running = True
         if not self._listen_only_when_armed:
             self._bind()
@@ -109,17 +115,17 @@ class RadarMonitor(QObject):
             self._sock.bind((self._bind_ip, self._bind_port))
             self._sock.settimeout(1.0)
             self.listening = True
-            self._log_fn(f"[RADAR] UDP {self._bind_port} bound")
+            _logger.info("UDP %d bound", self._bind_port)
         except OSError as e:
-            self._log_fn(f"[RADAR] Bind fail: {e}")
+            _logger.error("Bind fail: %s", e)
             self.listening = False
 
     def _close_sock(self) -> None:
         if self._sock:
             try:
                 self._sock.close()
-            except Exception:
-                pass
+            except Exception as e:
+                _logger.debug("Socket close error: %s", e)
             self._sock = None
         self.listening = False
         self._last_packet_time = 0.0
@@ -131,7 +137,10 @@ class RadarMonitor(QObject):
                 time.sleep(0.1)
                 continue
             try:
-                data, _ = sock.recvfrom(1024)
+                data, addr = sock.recvfrom(1024)
+                # Source IP filtering
+                if self._allowed_ip and addr[0] != self._allowed_ip:
+                    continue
                 now = time.perf_counter()
 
                 with self._lock:
@@ -152,7 +161,7 @@ class RadarMonitor(QObject):
                 # Check stop condition in main loop
                 self._check_stop(now)
 
-            except socket.timeout:
+            except TimeoutError:
                 # Periodically check stop condition
                 with self._lock:
                     last = self._last_packet_time
@@ -162,7 +171,8 @@ class RadarMonitor(QObject):
                 continue
             except OSError:
                 break
-            except Exception:
+            except Exception as e:
+                _logger.debug("Recv error: %s", e)
                 continue
 
     def _check_stop(self, now: float) -> None:
@@ -188,6 +198,15 @@ class RadarMonitor(QObject):
             while self._pkt_window and now - self._pkt_window[0] > 1.0:
                 self._pkt_window.popleft()
             return float(len(self._pkt_window))
+
+    def is_listening(self) -> bool:
+        """Thread-safe read of listening state."""
+        return self.listening
+
+    def is_magic_detected(self) -> bool:
+        """Thread-safe read of magic detection state."""
+        with self._lock:
+            return self.magic_detected
 
     def reset_detection(self) -> None:
         """Reset trigger/stop detection state (e.g. on re-arm)."""

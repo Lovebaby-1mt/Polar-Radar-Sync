@@ -11,20 +11,25 @@ Orchestrates:
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, pyqtSignal
 
-from polar_sync.state import DeviceState, StateMachine, RecordingMode
-from polar_sync.devices.polar import DeviceManager
-from polar_sync.devices.radar import RadarMonitor
-from polar_sync.signal.buffer import SignalBuffer
-from polar_sync.signal.reset import soft_reset, hard_reset
+if TYPE_CHECKING:
+    from polar_sync.devices.polar import DeviceManager
+    from polar_sync.devices.radar import RadarMonitor
+
+from polar_sync.signal.reset import hard_reset, soft_reset
+from polar_sync.state import DeviceState, RecordingMode, StateMachine
 from polar_sync.storage.txt_writer import TXTWriter
+from polar_sync.sync.watchdog import ConnectionWatchdog
+
+_logger = logging.getLogger("polar_sync.sync.controller")
 
 
 class RecordingController(QObject):
@@ -49,6 +54,7 @@ class RecordingController(QObject):
     device_disconnected = pyqtSignal(str)
     device_streaming = pyqtSignal(str)
     device_failed = pyqtSignal(str, str)
+    device_degraded = pyqtSignal(str, str)
     recording_started = pyqtSignal(str)
     recording_stopped = pyqtSignal()
 
@@ -58,25 +64,46 @@ class RecordingController(QObject):
         device_manager: DeviceManager,
         radar_monitor: RadarMonitor,
         pre_trigger_ms: float = 500.0,
+        cfg: dict | None = None,
     ):
         super().__init__()
         self._sm = state_machine
         self._dm = device_manager
         self._radar = radar_monitor
-        self._writer: Optional[TXTWriter] = None
+        self._cfg = cfg or {}
+        self._writer: TXTWriter | None = None
         self._mode = RecordingMode.SYNC
         self._output_dir: Path = Path(".")
 
         # Connect state machine transitions
         self._sm.on_transition.append(self._on_state_change)
 
-        # Connect radar signals
-        self._radar.trigger_detected.connect(self._on_radar_trigger)
-        self._radar.stop_detected.connect(self._on_radar_stop)
+        # Connect radar signals with QueuedConnection (radar emits from UDP thread)
+        self._radar.trigger_detected.connect(
+            self._on_radar_trigger, Qt.ConnectionType.QueuedConnection
+        )
+        self._radar.stop_detected.connect(
+            self._on_radar_stop, Qt.ConnectionType.QueuedConnection
+        )
 
         self._pre_trigger_ms = pre_trigger_ms  # padding before trigger
+        self._ecg_sr: int = self._cfg.get("polar", {}).get("ecg_sample_rate", 130)
+        self._ecg_res: int = self._cfg.get("polar", {}).get("ecg_resolution", 14)
         self._drain_running = False
-        self._drain_thread: Optional[threading.Thread] = None
+        self._drain_thread: threading.Thread | None = None
+
+        # WARMUP stability tracking
+        self._stable_start: dict[str, float] = {}
+        self._stable_window = float(self._cfg.get("polar", {}).get("stable_window", 3.0))
+        self._stable_rate_min = float(self._cfg.get("polar", {}).get("stable_rate_min", 100.0))
+
+        # Health watchdog
+        sync_cfg = self._cfg.get("sync", {})
+        self._watchdog = ConnectionWatchdog(
+            stale_timeout=sync_cfg.get("stale_timeout", 5.0),
+            degraded_rate_min=float(self._cfg.get("polar", {}).get("stable_rate_min", 100)),
+        )
+        self._watchdog.device_health_changed.connect(self._on_device_health)
 
     # ------------------------------------------------------------------
     # Properties
@@ -158,15 +185,35 @@ class RecordingController(QObject):
             return  # don't change state while recording
 
         if any_streaming and self._sm.state == DeviceState.SCANNING:
-            # At least one device streaming → go to WARMUP then READY
             self._sm.transition(DeviceState.WARMUP)
-            self._sm.transition(DeviceState.READY)
+            # Record stable start for all currently streaming devices
+            now = time.perf_counter()
+            for mac, c in self._dm.collectors.items():
+                if c.streaming:
+                    self._stable_start.setdefault(mac, now)
         elif not any_connected and self._sm.state != DeviceState.SCANNING:
             self._sm.transition(DeviceState.SCANNING)
 
     def get_device_rate(self, mac: str) -> float:
         c = self._dm.get_by_mac(mac)
         return c.buffer.effective_rate() if c else 0.0
+
+    def check_warmup_stability(self) -> None:
+        """Called from UI tick. Promotes WARMUP→READY when rate is stable."""
+        if self._sm.state != DeviceState.WARMUP:
+            return
+        now = time.perf_counter()
+        for mac, c in self._dm.collectors.items():
+            if not c.streaming:
+                continue
+            rate = c.buffer.effective_rate()
+            start = self._stable_start.get(mac, now)
+            if rate >= self._stable_rate_min and (now - start) >= self._stable_window:
+                self._sm.transition(DeviceState.READY)
+                self._emit_log(f"[{c.name}] Stable at {rate:.0f} Hz → READY")
+                return
+            if rate < self._stable_rate_min:
+                self._stable_start[mac] = now
 
     # ------------------------------------------------------------------
     # Recording control
@@ -211,7 +258,7 @@ class RecordingController(QObject):
         pre_padding: dict[str, tuple] = {}  # name -> (t_arr, v_arr)
         pre_hr: dict[str, tuple] = {}        # name -> (t_arr, v_arr)
         if trigger_time and self._pre_trigger_ms > 0:
-            for mac, c in self._dm.collectors.items():
+            for _mac, c in self._dm.collectors.items():
                 if not c.streaming:
                     continue
                 t_ecg, v_ecg = c.buffer.get_last_ms(self._pre_trigger_ms)
@@ -230,8 +277,8 @@ class RecordingController(QObject):
         self._writer = TXTWriter(
             path_prefix=session_dir,
             devices=streaming_devices,
-            sample_rate=130,
-            ecg_resolution=14,
+            sample_rate=self._ecg_sr,
+            ecg_resolution=self._ecg_res,
             flush_interval=2.0,
         )
         self._writer.start(self._emit_log)
@@ -242,15 +289,13 @@ class RecordingController(QObject):
             self._writer.queue_event(f"TRIGGER_TIME: {trigger_time}")
             self._writer.queue_event(f"PRE_TRIGGER_PADDING_MS: {self._pre_trigger_ms}")
 
-        # --- Write pre-trigger padding ---
+        # --- Write pre-trigger padding (batched) ---
         for name, (t_arr, v_arr) in pre_padding.items():
-            # Convert to list-of-samples format
-            n = len(v_arr)
-            for i in range(n):
-                self._writer.queue_ecg(name, t_arr[i], [float(v_arr[i])])
+            if len(v_arr) > 0:
+                self._writer.queue_ecg(name, float(t_arr[0]), [float(v) for v in v_arr])
         for name, (t_arr, v_arr) in pre_hr.items():
             for i in range(len(v_arr)):
-                self._writer.queue_hr(name, t_arr[i], float(v_arr[i]), [])
+                self._writer.queue_hr(name, float(t_arr[i]), float(v_arr[i]), [])
 
         self._sm.transition(DeviceState.RECORDING)
         self._start_drain()
@@ -285,8 +330,8 @@ class RecordingController(QObject):
             if self._writer:
                 try:
                     self._writer.stop()
-                except Exception:
-                    pass
+                except Exception as e:
+                    _logger.debug("Writer stop error during hard reset: %s", e)
                 self._writer = None
 
         self._dm.stop_all()
@@ -355,6 +400,11 @@ class RecordingController(QObject):
                 hr_chunks = c.buffer.drain_rec_hr()
                 for ts, bpm, rris in hr_chunks:
                     self._writer.queue_hr(name, ts, bpm, rris)
+
+                # Health check
+                rate = c.buffer.effective_rate()
+                self._watchdog.check(mac, name, c.streaming, rate)
+
             time.sleep(0.5)
 
     # ------------------------------------------------------------------
@@ -363,6 +413,11 @@ class RecordingController(QObject):
 
     def _on_state_change(self, event) -> None:
         self.state_changed.emit(str(event.from_state), str(event.to_state))
+
+    def _on_device_health(self, health) -> None:
+        """Handle device health changes from watchdog."""
+        self.device_degraded.emit(health.mac, health.message)
+        self._emit_log(f"[{health.name}] Health: {health.level} — {health.message}")
 
     def _emit_log(self, msg: str) -> None:
         self.log.emit(msg)
