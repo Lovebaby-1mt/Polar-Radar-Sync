@@ -2,13 +2,9 @@
 # Override by placing a custom config in config/user.yaml
 
 polar:
-  devices:
-    - name: "Device_01_Chest"
-      mac: "24:AC:AC:0B:D6:5E"
-    # - name: "Device_02_LeftArm"
-    #   mac: "A0:B1:C2:D3:E4:F5"
-    # - name: "Device_03_RightArm"
-    #   mac: "F5:E4:D3:C2:B1:A0"
+  devices: []
+    # - name: "Device_01_Chest"
+    #   mac: "AA:BB:CC:DD:EE:FF"
   ecg_sample_rate: 130
   ecg_resolution: 14
   auto_reconnect: true
@@ -28,18 +24,15 @@ radar:
   listen_only_when_armed: true
 
 storage:
-  output_dir: "D:\\workspace\\datasets\\dataset_real"
+  output_dir: "./output"
   flush_interval: 2.0
-  log_dir: "D:\\workspace\\datasets\\dataset_real\\logs"
+  log_dir: "./logs"
 
 sync:
   pre_trigger_ms: 500  # milliseconds of ECG data before trigger to include as padding
 
 display:
-  ecg_window_seconds: 10
-  bpm_history: 300
-  ecg_y_auto: true
-  ecg_y_range: [-3000, 3000]
+  ecg_window_seconds: 5
 
 logging:
   level: "INFO"

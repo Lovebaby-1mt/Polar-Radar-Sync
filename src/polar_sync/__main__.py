@@ -1,4 +1,6 @@
 """Allow `python -m polar_sync` to run."""
-from polar_sync.main import main
 import sys
+
+from polar_sync.main import main
+
 sys.exit(main())

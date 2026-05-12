@@ -24,10 +24,14 @@ Soft reset (signal only, no state change):
 
 from __future__ import annotations
 
+import logging
+import threading
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import Optional, Callable
-from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, ClassVar
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # ---------------------------------------------------------------------------
 # State & Mode enums
@@ -99,17 +103,20 @@ class StateMachine:
     """
 
     def __init__(self, initial: DeviceState = DeviceState.SCANNING):
+        self._lock = threading.Lock()
         self._state = initial
         self.on_transition: list[Callable[[TransitionEvent], None]] = []
 
     @property
     def state(self) -> DeviceState:
-        return self._state
+        with self._lock:
+            return self._state
 
     def can_transition(self, target: DeviceState) -> bool:
-        if target == DeviceState.SCANNING and self._state != DeviceState.SCANNING:
-            return True  # hard reset from anywhere
-        return (self._state, target) in _TRANSITIONS
+        with self._lock:
+            if target == DeviceState.SCANNING and self._state != DeviceState.SCANNING:
+                return True
+            return (self._state, target) in _TRANSITIONS
 
     def transition(self, target: DeviceState, reason: str = "") -> bool:
         """
@@ -122,23 +129,24 @@ class StateMachine:
         reason : str
             Optional human-readable reason for logging.
         """
-        # Hard reset shortcut
-        if target == DeviceState.SCANNING and self._state != DeviceState.SCANNING:
-            action = reason or "hard_reset"
+        with self._lock:
+            # Hard reset shortcut
+            if target == DeviceState.SCANNING and self._state != DeviceState.SCANNING:
+                action = reason or "hard_reset"
+                old = self._state
+                self._state = target
+                self._emit(old, target, action)
+                return True
+
+            key = (self._state, target)
+            if key not in _TRANSITIONS:
+                return False
+
+            action = _TRANSITIONS[key]
             old = self._state
             self._state = target
             self._emit(old, target, action)
             return True
-
-        key = (self._state, target)
-        if key not in _TRANSITIONS:
-            return False
-
-        action = _TRANSITIONS[key]
-        old = self._state
-        self._state = target
-        self._emit(old, target, action)
-        return True
 
     def hard_reset(self) -> None:
         """Force transition to SCANNING from any state."""
@@ -154,13 +162,13 @@ class StateMachine:
             try:
                 cb(event)
             except Exception:
-                pass  # don't let observer errors break the machine
+                logging.getLogger("polar_sync.state").debug("Observer error", exc_info=True)
 
     # ------------------------------------------------------------------
     # State colour mapping (for UI)
     # ------------------------------------------------------------------
 
-    STATE_COLORS: dict[DeviceState, str] = {
+    STATE_COLORS: ClassVar[dict[DeviceState, str]] = {
         DeviceState.SCANNING: "#6C7086",   # grey
         DeviceState.WARMUP: "#CBA6F7",     # purple
         DeviceState.READY: "#89B4FA",      # blue

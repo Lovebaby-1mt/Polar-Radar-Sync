@@ -1,4 +1,4 @@
-# Polar-Radar-Sync v2.0
+# Polar-Radar-Sync v2.2
 
 > Multi-device Polar H10 ECG synchronous acquisition platform, triggered by mmWave radar UDP stream.
 
@@ -13,8 +13,13 @@ Polar-Radar-Sync is a **shadow system** for mmWave Studio. It does NOT control r
 - **Multi-device**: Scan BLE nearby Polar devices, independently connect/disconnect each one
 - **Dual mode**: Manual (Mode A) or Radar-synced (Mode B) recording
 - **Dual reset**: Soft reset (clear signals, keep connection) vs Hard reset (disconnect all)
-- **TXT output**: Compatible with GroundTruth_Polar reference format
-- **Signal quality monitoring**: Electrode detection, rate checking, saturation alerts
+- **Dual output**: TXT (GroundTruth_Polar compatible) + HDF5 (compressed, multi-device)
+- **WARMUP stability gate**: Waits for stable ECG rate before allowing recording
+- **Connection health watchdog**: GOOD / DEGRADED / STALE per-device monitoring
+- **Recording progress**: Live elapsed time and sample count during recording
+- **Quality visualization**: Colored dot indicator (green/yellow/red) on ECG plots
+- **Connection retry**: Failed devices show Retry button
+- **Config persistence**: Output directory saved across sessions
 - **Dark theme**: Catppuccin Mocha UI
 
 ---
@@ -31,7 +36,8 @@ Polar-Radar-Sync is a **shadow system** for mmWave Studio. It does NOT control r
 │  └── Log Console                                          │
 ├──────────────────────────────────────────────────────────┤
 │  Sync Layer                                               │
-│  └── RecordingController (ARM/REC/STOP/HARD/SOFT RESET)   │
+│  ├── RecordingController (ARM/REC/STOP/HARD/SOFT RESET)   │
+│  └── ConnectionWatchdog (GOOD/DEGRADED/STALE health)      │
 ├──────────────────────────────────────────────────────────┤
 │  Device Layer                                             │
 │  ├── DeviceScanner (bleak BLE scan, background thread)    │
@@ -44,7 +50,8 @@ Polar-Radar-Sync is a **shadow system** for mmWave Studio. It does NOT control r
 │  └── QualityMonitor                                       │
 ├──────────────────────────────────────────────────────────┤
 │  Storage Layer                                            │
-│  └── TXTWriter (thread-safe queue + flush to text files)  │
+│  ├── TXTWriter (thread-safe queue + flush to text files)  │
+│  └── HDF5Writer (thread-safe queue + compressed datasets) │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -286,10 +293,13 @@ Polar-Radar-Sync/
 │   │   └── quality.py        # QualityMonitor
 │   ├── storage/
 │   │   ├── __init__.py
-│   │   └── txt_writer.py     # TXTWriter (thread-safe text output)
+│   │   ├── commands.py       # Write command dataclasses
+│   │   ├── txt_writer.py     # TXTWriter (thread-safe text output)
+│   │   └── hdf5_writer.py    # HDF5Writer (thread-safe HDF5 output)
 │   ├── sync/
 │   │   ├── __init__.py
-│   │   └── controller.py     # RecordingController
+│   │   ├── controller.py     # RecordingController
+│   │   └── watchdog.py       # ConnectionWatchdog
 │   └── ui/
 │       ├── __init__.py
 │       ├── main_window.py    # MainWindow
@@ -302,11 +312,19 @@ Polar-Radar-Sync/
 │       └── themes/
 │           └── dark.py       # Catppuccin Mocha
 ├── tests/
+│   ├── conftest.py           # Shared fixtures
 │   ├── test_state.py
 │   ├── test_buffer.py
 │   ├── test_reset.py
 │   ├── test_config.py
-│   └── test_quality.py
+│   ├── test_quality.py
+│   ├── test_controller.py
+│   ├── test_device_manager.py
+│   ├── test_scanner.py
+│   ├── test_radar.py
+│   ├── test_txt_writer.py
+│   ├── test_hdf5_writer.py
+│   └── test_watchdog.py
 ├── scripts/
 │   └── run.py                # Quick launcher
 ├── pyproject.toml
@@ -329,7 +347,7 @@ Polar-Radar-Sync/
 | Display Window | 10 s ECG, 300 pts HR |
 | UI Refresh Rate | 30 Hz (33 ms) |
 | Flush Interval | 2.0 s |
-| Version | 2.0.0 |
+| Version | 2.2.0 |
 
 ---
 
@@ -340,12 +358,19 @@ cd D:\workspace\Polar-Radar-Sync
 python -m pytest tests/ -v
 ```
 
-26 unit tests covering:
+104 unit tests covering:
 - State machine transitions (8 tests)
 - Signal buffer push/reset/drain/rate (7 tests)
 - Soft and hard reset (2 tests)
-- Config loading and merge (5 tests)
+- Config loading, merge, and persistence (7 tests)
 - Signal quality detection (4 tests)
+- Recording controller + WARMUP stability (20 tests)
+- Device manager + PolarCollector (19 tests)
+- Radar monitor lifecycle and detection (8 tests)
+- Device scanner + Polar identification (7 tests)
+- TXT writer lifecycle and format (8 tests)
+- HDF5 writer structure and data (9 tests)
+- Connection watchdog health (6 tests)
 
 ---
 
@@ -355,7 +380,6 @@ python -m pytest tests/ -v
 - [ ] Multi-device performance test (3+ Polar devices simultaneously)
 - [ ] Integration test with real hardware + mmWave radar
 - [ ] Error recovery: auto-reconnect on BLE disconnect during recording
-- [ ] Export to HDF5 as optional format (in addition to TXT)
 
 ---
 
