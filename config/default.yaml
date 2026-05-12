@@ -1,0 +1,47 @@
+# Polar-Radar-Sync Default Configuration
+# Override by placing a custom config in config/user.yaml
+
+polar:
+  devices:
+    - name: "Device_01_Chest"
+      mac: "24:AC:AC:0B:D6:5E"
+    # - name: "Device_02_LeftArm"
+    #   mac: "A0:B1:C2:D3:E4:F5"
+    # - name: "Device_03_RightArm"
+    #   mac: "F5:E4:D3:C2:B1:A0"
+  ecg_sample_rate: 130
+  ecg_resolution: 14
+  auto_reconnect: true
+  reconnect_delay: 3.0
+  max_reconnect: 5
+  min_rate: 100       # minimum acceptable ECG sample rate
+  stable_window: 3.0  # seconds of stable rate before READY
+  stable_rate_min: 100
+
+radar:
+  enabled: true
+  bind_ip: "0.0.0.0"
+  bind_port: 4098
+  dca1000_ip: "192.168.33.180"
+  magic_word: "0201040306050807"
+  stop_timeout: 2.0       # seconds of silence → stop signal
+  listen_only_when_armed: true
+
+storage:
+  output_dir: "D:\\workspace\\datasets\\dataset_real"
+  flush_interval: 2.0
+  log_dir: "D:\\workspace\\datasets\\dataset_real\\logs"
+
+sync:
+  pre_trigger_ms: 500  # milliseconds of ECG data before trigger to include as padding
+
+display:
+  ecg_window_seconds: 10
+  bpm_history: 300
+  ecg_y_auto: true
+  ecg_y_range: [-3000, 3000]
+
+logging:
+  level: "INFO"
+  file_log: true
+  console_log: true

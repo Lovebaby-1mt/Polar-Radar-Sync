@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.egg
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Config overrides (user-specific)
+config/user.yaml
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Virtual env
+.venv/
+venv/
+
+# Test cache
+.pytest_cache/
+
+# Output data
+sessions/
+*.h5
